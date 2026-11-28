@@ -140,7 +140,8 @@ jobs:
           Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "stage\headroom-${{ matrix.target }}\bin\${{ matrix.bin }}"
           Compress-Archive -Path "stage\headroom-${{ matrix.target }}" -DestinationPath "dist\headroom-${{ matrix.target }}.zip" -Force
           $hash = (Get-FileHash "dist\headroom-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  headroom-${{ matrix.target }}.zip" | Set-Content -Encoding ascii -NoNewline "dist\headroom-${{ matrix.target }}.zip.sha256"
+          $outPath = Join-Path (Get-Location) "dist\headroom-${{ matrix.target }}.zip.sha256"
+          [System.IO.File]::WriteAllText($outPath, "$hash  headroom-${{ matrix.target }}.zip`n", [System.Text.UTF8Encoding]::new($false))
 
       - uses: actions/upload-artifact@v4
         with:
@@ -173,7 +174,7 @@ jobs:
             for f in ./*.sha256; do
               sha256sum -c "$f"
             done
-            cat ./*.sha256 | LC_ALL=C sort -k2 > SHA256SUMS
+            awk '{ sub(/\r$/, ""); print }' ./*.sha256 | LC_ALL=C sort -k2 > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
           ls -la release-files/
