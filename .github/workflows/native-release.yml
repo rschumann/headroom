@@ -1,0 +1,186 @@
+name: Native Rust Release
+
+on:
+  push:
+    tags:
+      - 'native-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional tag name to publish (e.g. native-v0.31.1); leave empty for build-only verification
+        required: false
+        default: ''
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: headroom
+            cross: false
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: headroom
+            cross: false
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+            bin: headroom
+            cross: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+            bin: headroom
+            cross: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: headroom.exe
+            cross: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross linker (Linux aarch64)
+        if: matrix.cross == true
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          mkdir -p .cargo
+          cat >> .cargo/config.toml <<'EOF'
+          [target.aarch64-unknown-linux-gnu]
+          linker = "aarch64-linux-gnu-gcc"
+          EOF
+
+      - name: Run headroom-native unit tests (native targets)
+        if: matrix.cross == false && matrix.target != 'x86_64-apple-darwin'
+        run: cargo test -p headroom-native
+
+      - name: Build release binary
+        run: cargo build --release -p headroom-native --target ${{ matrix.target }}
+
+      - name: Inspect & smoke-test (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          file "$bin"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            otool -L "$bin"
+          else
+            if [ "${{ matrix.cross }}" = "true" ]; then
+              aarch64-linux-gnu-readelf -d "$bin" | head -n 30
+            else
+              ldd "$bin"
+            fi
+          fi
+          if [ "${{ matrix.cross }}" = "false" ] && [ "${{ matrix.target }}" != "x86_64-apple-darwin" ]; then
+            "$bin" version
+            tmp_home="$(mktemp -d)"
+            HEADROOM_WORKSPACE_DIR="$tmp_home" "$bin" stats --json
+          fi
+
+      - name: Smoke-test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "target\${{ matrix.target }}\release\${{ matrix.bin }}"
+          & $bin version
+          $env:HEADROOM_WORKSPACE_DIR = Join-Path $env:RUNNER_TEMP "headroom-smoke"
+          $json = '[{"id":1,"status":"ok","msg":"routine payload"},{"id":2,"status":"ok","msg":"routine payload"},{"id":3,"status":"ok","msg":"routine payload"},{"id":4,"status":"ok","msg":"routine payload"},{"id":5,"status":"ok","msg":"routine payload"},{"id":6,"status":"ok","msg":"routine payload"},{"id":7,"status":"ok","msg":"routine payload"},{"id":8,"status":"ok","msg":"routine payload"},{"id":9,"status":"ok","msg":"routine payload"},{"id":10,"status":"ok","msg":"routine payload"},{"id":11,"status":"ERROR","msg":"failure line"},{"id":12,"status":"ok","msg":"routine payload"}]'
+          $out = $json | & $bin compress --format json | ConvertFrom-Json
+          if (-not $out.hash) { throw "Missing CCR hash" }
+          $restored = & $bin retrieve $out.hash --format text
+          if ($restored -ne $json) { throw "CCR roundtrip mismatch" }
+          & $bin stats --json
+
+      - name: Package archive & SHA-256 (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist "stage/headroom-${{ matrix.target }}/bin"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "stage/headroom-${{ matrix.target }}/bin/${{ matrix.bin }}"
+          chmod 755 "stage/headroom-${{ matrix.target }}/bin/${{ matrix.bin }}"
+          tar -C stage -czf "dist/headroom-${{ matrix.target }}.tar.gz" "headroom-${{ matrix.target }}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "headroom-${{ matrix.target }}.tar.gz" > "headroom-${{ matrix.target }}.tar.gz.sha256"
+            else
+              shasum -a 256 "headroom-${{ matrix.target }}.tar.gz" > "headroom-${{ matrix.target }}.tar.gz.sha256"
+            fi
+          )
+
+      - name: Package archive & SHA-256 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist", "stage\headroom-${{ matrix.target }}\bin" | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "stage\headroom-${{ matrix.target }}\bin\${{ matrix.bin }}"
+          Compress-Archive -Path "stage\headroom-${{ matrix.target }}" -DestinationPath "dist\headroom-${{ matrix.target }}.zip" -Force
+          $hash = (Get-FileHash "dist\headroom-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  headroom-${{ matrix.target }}.zip" | Set-Content -Encoding ascii -NoNewline "dist\headroom-${{ matrix.target }}.zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: headroom-${{ matrix.target }}
+          path: |
+            dist/headroom-${{ matrix.target }}.${{ matrix.archive }}
+            dist/headroom-${{ matrix.target }}.${{ matrix.archive }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: publish GitHub Release
+    needs: [build]
+    runs-on: ubuntu-22.04
+    if: startsWith(github.ref, 'refs/tags/native-v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Verify checksums & assemble SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          find dist -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.sha256' \) -exec cp {} release-files/ \;
+          (
+            cd release-files
+            for f in ./*.sha256; do
+              sha256sum -c "$f"
+            done
+            cat ./*.sha256 | LC_ALL=C sort -k2 > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          ls -la release-files/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/*
+          generate_release_notes: true
+          draft: false
+          prerelease: false

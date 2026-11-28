@@ -14,10 +14,15 @@
 //!    Gemini / Cohere / Command without an HF registration (4.0), and
 //!    everything else (4.0).
 
+#[cfg(feature = "hf-tokenizer")]
 use std::collections::HashMap;
+#[cfg(feature = "hf-tokenizer")]
 use std::sync::{OnceLock, RwLock};
 
+#[cfg(feature = "hf-tokenizer")]
 use super::{EstimatingCounter, HfTokenizer, HfTokenizerError, TiktokenCounter, Tokenizer};
+#[cfg(not(feature = "hf-tokenizer"))]
+use super::{EstimatingCounter, TiktokenCounter, Tokenizer};
 
 /// Which family of tokenizer was selected for a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +72,7 @@ pub fn detect_backend(model: &str) -> Backend {
 /// 3. Estimation, with density calibrated per family (Claude → 3.5, Gemini /
 ///    Cohere / Command → 4.0, otherwise 4.0).
 pub fn get_tokenizer(model: &str) -> Box<dyn Tokenizer> {
+    #[cfg(feature = "hf-tokenizer")]
     if let Some(hf) = lookup_hf(model) {
         return Box::new(hf);
     }
@@ -93,23 +99,13 @@ fn default_estimator_for(model: &str) -> EstimatingCounter {
 }
 
 // ---- HuggingFace runtime registry --------------------------------------
-//
-// A process-global table mapping a lowercased model-name *prefix* to a loaded
-// `HfTokenizer`. The embedding application owns this — there's no autoloader
-// in core because we don't want to bundle tokenizer.json files (multi-MB) or
-// pull in HF Hub networking here.
-
+#[cfg(feature = "hf-tokenizer")]
 fn hf_table() -> &'static RwLock<HashMap<String, HfTokenizer>> {
     static TABLE: OnceLock<RwLock<HashMap<String, HfTokenizer>>> = OnceLock::new();
     TABLE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// Register `tokenizer` to handle every model whose lowercased name starts
-/// with `prefix`. Multiple prefixes can coexist; on lookup the longest
-/// matching prefix wins, so registering `"command-r-plus"` overrides a more
-/// general `"command-"` registration for that one model.
-///
-/// Calling this with the same `prefix` twice replaces the previous tokenizer.
+#[cfg(feature = "hf-tokenizer")]
 pub fn register_hf(prefix: impl Into<String>, tokenizer: HfTokenizer) {
     let key = prefix.into().to_ascii_lowercase();
     hf_table()
@@ -118,36 +114,22 @@ pub fn register_hf(prefix: impl Into<String>, tokenizer: HfTokenizer) {
         .insert(key, tokenizer);
 }
 
-/// Drop every HuggingFace registration. Intended for tests; production code
-/// should register once at startup.
+#[cfg(feature = "hf-tokenizer")]
 pub fn clear_hf_registrations() {
     hf_table().write().expect("hf registry poisoned").clear();
 }
 
-/// Convenience: download `tokenizer.json` for `repo` from the HuggingFace
-/// Hub and register it under `prefix`. One-line glue around
-/// [`HfTokenizer::from_pretrained`] + [`register_hf`].
-///
-/// Useful for proxy startup code that wants real tokenizers for the major
-/// non-OpenAI families. Each call is independent — failure for one model
-/// (e.g. a gated Llama repo without `HF_TOKEN`) does not affect others.
-///
-/// ```no_run
-/// use headroom_core::tokenizer::try_register_hf;
-/// let _ = try_register_hf("command-", "CohereForAI/c4ai-command-r-v01");
-/// let _ = try_register_hf("mistral-", "mistralai/Mistral-7B-v0.1");
-/// ```
+#[cfg(feature = "hf-tokenizer")]
 pub fn try_register_hf(prefix: &str, repo: &str) -> Result<(), HfTokenizerError> {
     let t = HfTokenizer::from_pretrained(repo)?;
     register_hf(prefix, t);
     Ok(())
 }
 
+#[cfg(feature = "hf-tokenizer")]
 fn lookup_hf(model: &str) -> Option<HfTokenizer> {
     let m = model.to_ascii_lowercase();
     let table = hf_table().read().expect("hf registry poisoned");
-    // Longest prefix wins: a `command-r-plus` registration must beat
-    // `command-` for that model, regardless of insertion order.
     table
         .iter()
         .filter(|(prefix, _)| m.starts_with(prefix.as_str()))
@@ -159,8 +141,7 @@ fn lookup_hf(model: &str) -> Option<HfTokenizer> {
 mod tests {
     use super::*;
 
-    /// Same minimal tokenizer.json used by hf_impl tests; inlined here so we
-    /// can register it without depending on a fixture file.
+    #[cfg(feature = "hf-tokenizer")]
     const TINY_TOKENIZER_JSON: &str = r#"{
         "version": "1.0",
         "truncation": null,
@@ -177,14 +158,11 @@ mod tests {
         }
     }"#;
 
+    #[cfg(feature = "hf-tokenizer")]
     fn tiny(name: &str) -> HfTokenizer {
         HfTokenizer::from_bytes(name, TINY_TOKENIZER_JSON.as_bytes()).unwrap()
     }
 
-    /// Tests share a process-global table. `cargo test` runs them in parallel
-    /// by default, so without serialization one test's `clear` would wipe
-    /// another test's registrations mid-assertion. We serialize the tests
-    /// that touch the registry behind a single mutex.
     static REGISTRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct RegistryGuard<'a> {
@@ -192,15 +170,15 @@ mod tests {
     }
     impl<'a> RegistryGuard<'a> {
         fn acquire() -> Self {
-            // Recover from a poisoned lock — a panic in one test should not
-            // break every subsequent test in the file.
             let g = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "hf-tokenizer")]
             clear_hf_registrations();
             Self { _g: g }
         }
     }
     impl<'a> Drop for RegistryGuard<'a> {
         fn drop(&mut self) {
+            #[cfg(feature = "hf-tokenizer")]
             clear_hf_registrations();
         }
     }
@@ -263,6 +241,7 @@ mod tests {
         assert_eq!(gemini.count_text(&"a".repeat(40)), 10);
     }
 
+    #[cfg(feature = "hf-tokenizer")]
     #[test]
     fn registered_hf_wins_over_estimator() {
         let _g = RegistryGuard::acquire();
@@ -273,6 +252,7 @@ mod tests {
         assert_eq!(t.backend(), Backend::HuggingFace);
     }
 
+    #[cfg(feature = "hf-tokenizer")]
     #[test]
     fn registered_hf_does_not_override_tiktoken() {
         // A user accidentally registers an HF tokenizer with the prefix
@@ -285,6 +265,7 @@ mod tests {
         assert_eq!(t.backend(), Backend::HuggingFace);
     }
 
+    #[cfg(feature = "hf-tokenizer")]
     #[test]
     fn longest_prefix_wins() {
         let _g = RegistryGuard::acquire();
@@ -305,6 +286,7 @@ mod tests {
         assert_eq!(t2.backend(), Backend::HuggingFace);
     }
 
+    #[cfg(feature = "hf-tokenizer")]
     #[test]
     fn case_insensitive_registration() {
         let _g = RegistryGuard::acquire();
@@ -313,6 +295,7 @@ mod tests {
         assert_eq!(t.backend(), Backend::HuggingFace);
     }
 
+    #[cfg(feature = "hf-tokenizer")]
     #[test]
     fn clear_resets_state() {
         let _g = RegistryGuard::acquire();
@@ -323,6 +306,7 @@ mod tests {
         assert_eq!(t.backend(), Backend::Estimation);
     }
 
+    #[cfg(feature = "hf-tokenizer")]
     #[test]
     fn unrelated_models_still_estimate() {
         let _g = RegistryGuard::acquire();
@@ -331,6 +315,7 @@ mod tests {
         assert_eq!(t.backend(), Backend::Estimation);
     }
 
+    #[cfg(feature = "hf-tokenizer")]
     #[test]
     fn detect_backend_ignores_runtime_registrations() {
         let _g = RegistryGuard::acquire();

@@ -30,15 +30,20 @@
 //!   and Gemini, calibrated to match the Python implementation.
 
 mod estimator;
+#[cfg(feature = "hf-tokenizer")]
 mod hf_impl;
 mod registry;
 mod tiktoken_impl;
 
 pub use estimator::EstimatingCounter;
+#[cfg(feature = "hf-tokenizer")]
 pub use hf_impl::{HfTokenizer, HfTokenizerError};
+#[cfg(feature = "hf-tokenizer")]
 pub use registry::{
     clear_hf_registrations, detect_backend, get_tokenizer, register_hf, try_register_hf, Backend,
 };
+#[cfg(not(feature = "hf-tokenizer"))]
+pub use registry::{detect_backend, get_tokenizer, Backend};
 pub use tiktoken_impl::{TiktokenCounter, TiktokenError};
 
 /// Counts tokens. Implementations must be thread-safe (`Send + Sync`).

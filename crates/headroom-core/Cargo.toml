@@ -17,12 +17,12 @@ tiktoken-rs = "0.11"
 # `tokenizers` is the HuggingFace pure-Rust tokenizer crate. Default features
 # pull in `onig` for the BPE pre-tokenizer regex; that vendors oniguruma so it
 # builds without a system dep on macOS/Linux.
-tokenizers = "0.22"
+tokenizers = { version = "0.22", optional = true }
 # `hf-hub` is the HuggingFace Hub client. We use the blocking `ureq` transport
 # with `rustls` (no system OpenSSL dep — keeps the binary static-linkable for
 # AWS deploys). `from_pretrained` is called once at startup, so blocking is
 # fine; if a tokio caller needs it later we can wrap in `spawn_blocking`.
-hf-hub = { version = "0.4", default-features = false, features = ["ureq", "rustls-tls"] }
+hf-hub = { version = "0.4", optional = true, default-features = false, features = ["ureq", "rustls-tls"] }
 # `md5` for the CCR cache_key. Python's compression_store hashes the original
 # diff with MD5 truncated to 24 hex chars; we must match byte-for-byte.
 md-5 = "0.10"
@@ -67,7 +67,7 @@ flate2 = "1"
 # crate depends on `ort`, which is already in our dep tree via
 # `fastembed`, so adding it doesn't pull a new ML runtime — both
 # crates share the ONNX Runtime singleton.
-magika = "1"
+magika = { version = "1", optional = true }
 # `unidiff` is the Stage-3d Tier-2 diff detector. We use the parser
 # itself as the "is this a diff?" oracle — anything that successfully
 # parses to ≥1 PatchedFile is a diff. The deterministic parser
@@ -123,7 +123,7 @@ redis = { version = "0.27", optional = true, default-features = false }
 http = "1"
 
 [target.'cfg(all(not(windows), not(all(target_os = "macos", target_arch = "x86_64"))))'.dependencies]
-fastembed = { version = "5", default-features = false, features = [
+fastembed = { version = "5", optional = true, default-features = false, features = [
     "hf-hub-rustls-tls",
     "ort-download-binaries-rustls-tls",
     "image-models",
@@ -135,7 +135,7 @@ fastembed = { version = "5", default-features = false, features = [
 # several minutes per wheel. Load the pip `onnxruntime` dylib at runtime
 # instead (same approach as Windows below). `headroom/_ort.py` pins
 # `ORT_DYLIB_PATH` before `headroom._core` imports.
-fastembed = { version = "5", default-features = false, features = [
+fastembed = { version = "5", optional = true, default-features = false, features = [
     "hf-hub-rustls-tls",
     "ort-load-dynamic",
     "image-models",
@@ -145,14 +145,23 @@ fastembed = { version = "5", default-features = false, features = [
 # `ort-download-binaries-*` emits DirectML link libs on Windows (`DXCORE`,
 # `DXGI`, `D3D12`, `DirectML`). Users installing `headroom-ai[all]` from
 # sdist often do not have those SDK libs, so load ORT dynamically instead.
-fastembed = { version = "5", default-features = false, features = [
+fastembed = { version = "5", optional = true, default-features = false, features = [
     "hf-hub-rustls-tls",
     "ort-load-dynamic",
     "image-models",
 ] }
 
 [features]
-default = []
+default = ["onnx", "hf-tokenizer"]
+# Enable ONNX-backed ML classifiers/scorers (magika content classifier +
+# fastembed semantic relevance scorer). Disable via `default-features = false`
+# to build a 100% self-contained pure-Rust binary with zero external ONNX
+# Runtime DLL/dylib dependencies.
+onnx = ["dep:fastembed", "dep:magika"]
+# Enable HuggingFace `tokenizers` + `hf-hub` runtime tokenizer registration.
+# Disable via `default-features = false` to avoid C/oniguruma build deps when
+# tiktoken-rs + density estimation suffice.
+hf-tokenizer = ["dep:tokenizers", "dep:hf-hub"]
 # Compile in the Redis CCR backend. Enable for multi-worker deployments
 # that want a shared CCR store with no sticky-session at the LB. The
 # SQLite backend (always compiled) is the production default for

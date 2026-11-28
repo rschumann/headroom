@@ -26,8 +26,10 @@
 //! kernels, same weights — embeddings agree to floating-point
 //! representation. Cosine similarity agrees to ~1e-6.
 
+#[cfg(feature = "onnx")]
 use std::sync::Mutex;
 
+#[cfg(feature = "onnx")]
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
 
 use super::base::{RelevanceScore, RelevanceScorer};
@@ -41,35 +43,15 @@ use super::base::{RelevanceScore, RelevanceScorer};
 /// "sentence-transformers not installed" branch).
 pub struct EmbeddingScorer {
     pub model_name: String,
-    /// `None` when model load failed — `is_available()` returns false
-    /// and `score`/`score_batch` return empty scores. This lets
-    /// `HybridScorer::default()` work even when the model can't be
-    /// loaded (e.g. offline, no model cache).
-    ///
-    /// Wrapped in a `Mutex` because `TextEmbedding::embed` requires
-    /// `&mut self` (the underlying ONNX session is single-threaded).
-    /// Concurrent callers serialize on the inner lock, which is fine
-    /// for the SmartCrusher hot path — embedding inference is the
-    /// dominant cost so contention is bounded by inference latency,
-    /// not lock latency.
+    #[cfg(feature = "onnx")]
     model: Option<Mutex<TextEmbedding>>,
 }
 
 impl Default for EmbeddingScorer {
-    /// Returns an unloaded scorer (model = None, is_available = false).
-    ///
-    /// Mirrors Python's "sentence-transformers not installed" branch:
-    /// `HybridScorer::default()` constructs an EmbeddingScorer via
-    /// `default()`, finds it unavailable, and uses BM25-fallback.
-    ///
-    /// To get a real, model-backed scorer call `try_new()` explicitly
-    /// and pass it via `HybridScorer::with_scorers`. This separation
-    /// keeps `Default` cheap (no I/O) and predictable in tests —
-    /// otherwise model availability would depend on whether the user
-    /// has previously cached the weights.
     fn default() -> Self {
         EmbeddingScorer {
             model_name: "BAAI/bge-small-en-v1.5".to_string(),
+            #[cfg(feature = "onnx")]
             model: None,
         }
     }
@@ -85,13 +67,22 @@ impl EmbeddingScorer {
     /// (network failure during download, missing ONNX runtime
     /// binaries, etc.).
     pub fn try_new() -> Result<Self, String> {
-        Self::try_new_with_model(EmbeddingModel::BGESmallENV15)
+        #[cfg(feature = "onnx")]
+        {
+            Self::try_new_with_model(EmbeddingModel::BGESmallENV15)
+        }
+        #[cfg(not(feature = "onnx"))]
+        {
+            Err("EmbeddingScorer: ONNX feature disabled at build time (falling back to BM25)"
+                .to_string())
+        }
     }
 
     /// Construct with an explicit model. See `fastembed::EmbeddingModel`
     /// for the catalog. The default `BGESmallENV15` is the best
     /// quality/speed tradeoff for compression-relevance scoring on
     /// short snippets.
+    #[cfg(feature = "onnx")]
     pub fn try_new_with_model(model_kind: EmbeddingModel) -> Result<Self, String> {
         // fastembed links the precompiled ONNX Runtime binary, which contains
         // AVX2 instructions on x86. Loading/running it on a non-AVX2 CPU traps
@@ -117,26 +108,36 @@ impl RelevanceScorer for EmbeddingScorer {
         if item.is_empty() || context.is_empty() {
             return RelevanceScore::empty("Embedding: empty input");
         }
-        let Some(model) = &self.model else {
+        #[cfg(not(feature = "onnx"))]
+        {
+            let _ = (item, context);
             return RelevanceScore::empty("Embedding: model not available");
-        };
-        let mut guard = match model.lock() {
-            Ok(g) => g,
-            Err(_) => return RelevanceScore::empty("Embedding: lock poisoned"),
-        };
-        let embeddings = match guard.embed(vec![item.to_string(), context.to_string()], None) {
-            Ok(e) => e,
-            Err(e) => return RelevanceScore::empty(format!("Embedding: inference failed: {}", e)),
-        };
-        if embeddings.len() != 2 {
-            return RelevanceScore::empty("Embedding: unexpected embedding count");
         }
-        let sim = cosine_similarity(&embeddings[0], &embeddings[1]);
-        RelevanceScore::new(
-            sim,
-            format!("Embedding: semantic similarity {:.2}", sim),
-            Vec::new(),
-        )
+        #[cfg(feature = "onnx")]
+        {
+            let Some(model) = &self.model else {
+                return RelevanceScore::empty("Embedding: model not available");
+            };
+            let mut guard = match model.lock() {
+                Ok(g) => g,
+                Err(_) => return RelevanceScore::empty("Embedding: lock poisoned"),
+            };
+            let embeddings = match guard.embed(vec![item.to_string(), context.to_string()], None) {
+                Ok(e) => e,
+                Err(e) => {
+                    return RelevanceScore::empty(format!("Embedding: inference failed: {}", e))
+                }
+            };
+            if embeddings.len() != 2 {
+                return RelevanceScore::empty("Embedding: unexpected embedding count");
+            }
+            let sim = cosine_similarity(&embeddings[0], &embeddings[1]);
+            RelevanceScore::new(
+                sim,
+                format!("Embedding: semantic similarity {:.2}", sim),
+                Vec::new(),
+            )
+        }
     }
 
     fn score_batch(&self, items: &[&str], context: &str) -> Vec<RelevanceScore> {
@@ -149,60 +150,78 @@ impl RelevanceScorer for EmbeddingScorer {
                 .map(|_| RelevanceScore::empty("Embedding: empty context"))
                 .collect();
         }
-        let Some(model) = &self.model else {
+        #[cfg(not(feature = "onnx"))]
+        {
             return items
                 .iter()
                 .map(|_| RelevanceScore::empty("Embedding: model not available"))
                 .collect();
-        };
-        let mut guard = match model.lock() {
-            Ok(g) => g,
-            Err(_) => {
-                return items
-                    .iter()
-                    .map(|_| RelevanceScore::empty("Embedding: lock poisoned"))
-                    .collect();
-            }
-        };
-
-        // Encode items + context in one batch — saves model dispatch
-        // overhead. Mirrors Python fastembed batch encoding.
-        let mut all_texts: Vec<String> = items.iter().map(|s| s.to_string()).collect();
-        all_texts.push(context.to_string());
-        let embeddings = match guard.embed(all_texts, None) {
-            Ok(e) => e,
-            Err(e) => {
-                return items
-                    .iter()
-                    .map(|_| RelevanceScore::empty(format!("Embedding: inference failed: {}", e)))
-                    .collect();
-            }
-        };
-        if embeddings.len() != items.len() + 1 {
-            return items
-                .iter()
-                .map(|_| RelevanceScore::empty("Embedding: unexpected embedding count"))
-                .collect();
         }
+        #[cfg(feature = "onnx")]
+        {
+            let Some(model) = &self.model else {
+                return items
+                    .iter()
+                    .map(|_| RelevanceScore::empty("Embedding: model not available"))
+                    .collect();
+            };
+            let mut guard = match model.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return items
+                        .iter()
+                        .map(|_| RelevanceScore::empty("Embedding: lock poisoned"))
+                        .collect();
+                }
+            };
 
-        let context_emb = embeddings.last().unwrap().clone();
-        embeddings
-            .iter()
-            .take(items.len())
-            .map(|emb| {
-                let sim = cosine_similarity(emb, &context_emb);
-                RelevanceScore::new(sim, format!("Embedding: {:.2}", sim), Vec::new())
-            })
-            .collect()
+            // Encode items + context in one batch — saves model dispatch
+            // overhead. Mirrors Python fastembed batch encoding.
+            let mut all_texts: Vec<String> = items.iter().map(|s| s.to_string()).collect();
+            all_texts.push(context.to_string());
+            let embeddings = match guard.embed(all_texts, None) {
+                Ok(e) => e,
+                Err(e) => {
+                    return items
+                        .iter()
+                        .map(|_| RelevanceScore::empty(format!("Embedding: inference failed: {}", e)))
+                        .collect();
+                }
+            };
+            if embeddings.len() != items.len() + 1 {
+                return items
+                    .iter()
+                    .map(|_| RelevanceScore::empty("Embedding: unexpected embedding count"))
+                    .collect();
+            }
+
+            let context_emb = embeddings.last().unwrap().clone();
+            embeddings
+                .iter()
+                .take(items.len())
+                .map(|emb| {
+                    let sim = cosine_similarity(emb, &context_emb);
+                    RelevanceScore::new(sim, format!("Embedding: {:.2}", sim), Vec::new())
+                })
+                .collect()
+        }
     }
 
     fn is_available(&self) -> bool {
-        self.model.is_some()
+        #[cfg(feature = "onnx")]
+        {
+            self.model.is_some()
+        }
+        #[cfg(not(feature = "onnx"))]
+        {
+            false
+        }
     }
 }
 
 /// Cosine similarity for two vectors. Clamped to `[0, 1]` since we
 /// only care about positive similarity (mirrors Python `_cosine_similarity`).
+#[cfg_attr(not(feature = "onnx"), allow(dead_code))]
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     if a.is_empty() || b.is_empty() || a.len() != b.len() {
         return 0.0;
@@ -242,6 +261,7 @@ mod tests {
     fn unavailable_scorer() -> EmbeddingScorer {
         EmbeddingScorer {
             model_name: "test".to_string(),
+            #[cfg(feature = "onnx")]
             model: None,
         }
     }

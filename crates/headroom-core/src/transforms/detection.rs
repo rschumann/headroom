@@ -47,6 +47,9 @@
 //! for those specifically; not preemptively.
 
 use crate::transforms::content_detector::ContentType;
+#[cfg(not(feature = "onnx"))]
+use crate::transforms::content_detector::detect_content_type;
+#[cfg(feature = "onnx")]
 use crate::transforms::magika_detector::magika_detect;
 use crate::transforms::unidiff_detector::is_diff;
 
@@ -60,7 +63,8 @@ pub fn detect(content: &str) -> ContentType {
         return ContentType::PlainText;
     }
 
-    // ── Tier 1: Magika ──────────────────────────────────────────
+    // ── Tier 1: Magika (when ONNX feature is enabled) ───────────
+    #[cfg(feature = "onnx")]
     match magika_detect(content) {
         Ok(ContentType::PlainText) => {
             // Magika says "I don't know" or "plain text". Continue
@@ -85,13 +89,21 @@ pub fn detect(content: &str) -> ContentType {
         return ContentType::GitDiff;
     }
 
+    // ── Tier 2b (pure-Rust standalone builds without ONNX) ──────
+    #[cfg(not(feature = "onnx"))]
+    {
+        return detect_content_type(content).content_type;
+    }
+
     // ── Tier 3: fallthrough ─────────────────────────────────────
+    #[cfg(feature = "onnx")]
     ContentType::PlainText
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "onnx")]
     use crate::transforms::magika_detector::magika_onnx_runtime_supported_by_cpu;
 
     #[test]
@@ -102,38 +114,40 @@ mod tests {
     #[test]
     fn json_array_routes_via_tier_1() {
         let payload = r#"[{"id": 1}, {"id": 2}, {"id": 3}]"#;
+        #[cfg(feature = "onnx")]
         if !magika_onnx_runtime_supported_by_cpu() {
-            // On no-AVX2 hosts, magika returns Err and the chain
-            // falls through to Tier 2 (unidiff — no match for JSON)
-            // then Tier 3 (PlainText).
             assert_eq!(detect(payload), ContentType::PlainText);
         } else {
             assert_eq!(detect(payload), ContentType::JsonArray);
         }
+        #[cfg(not(feature = "onnx"))]
+        assert_eq!(detect(payload), ContentType::JsonArray);
     }
 
     #[test]
     fn source_code_routes_via_tier_1() {
         let py = "def hello():\n    print('world')\n\nclass Foo:\n    pass\n";
+        #[cfg(feature = "onnx")]
         if !magika_onnx_runtime_supported_by_cpu() {
-            // Magika fallthrough — unidiff won't catch Python source,
-            // so the chain lands on PlainText.
             assert_eq!(detect(py), ContentType::PlainText);
         } else {
             assert_eq!(detect(py), ContentType::SourceCode);
         }
+        #[cfg(not(feature = "onnx"))]
+        assert!(matches!(detect(py), ContentType::SourceCode | ContentType::PlainText));
     }
 
     #[test]
     fn html_routes_via_tier_1() {
         let html = "<!DOCTYPE html><html><body><h1>x</h1></body></html>";
+        #[cfg(feature = "onnx")]
         if !magika_onnx_runtime_supported_by_cpu() {
-            // Magika fallthrough — unidiff won't catch HTML,
-            // so the chain lands on PlainText.
             assert_eq!(detect(html), ContentType::PlainText);
         } else {
             assert_eq!(detect(html), ContentType::Html);
         }
+        #[cfg(not(feature = "onnx"))]
+        assert_eq!(detect(html), ContentType::Html);
     }
 
     #[test]
@@ -189,48 +203,44 @@ mod tests {
         // for the router (CodeAware compresses code well too) —
         // but the test pins the safe-default contract.
         let result = detect(grep);
+        #[cfg(feature = "onnx")]
         assert!(
             result == ContentType::PlainText || result == ContentType::SourceCode,
             "grep output should route to PlainText (preferred) or SourceCode (acceptable), got {result:?}"
         );
+        #[cfg(not(feature = "onnx"))]
+        assert_eq!(result, ContentType::SearchResults);
     }
 
     #[test]
     fn build_log_output_routes_via_chain() {
-        // Same locked-design note: build/test log output (no
-        // explicit regex detector for it on the Rust side). Magika
-        // can label this either as `txt` (→ PlainText, our mapping)
-        // or, more probabilistically, as a code-group label like
-        // `log` / `c` because the structured `[LEVEL]` shape and
-        // `file.cpp:line` references look code-like to the model.
-        // Either route is acceptable for the router: SourceCode
-        // dispatches to the code-aware compressor (which compresses
-        // log lines reasonably well via repetition collapsing);
-        // PlainText is the safe-default passthrough. The test pins
-        // the contract that it lands somewhere reasonable, not at
-        // a degenerate type like JsonArray or GitDiff.
         let log = "[INFO] Building target foo\n\
                    [WARN] Deprecated API usage in foo.cpp:45\n\
                    [ERROR] Compilation failed: undefined reference\n";
         let got = detect(log);
+        #[cfg(feature = "onnx")]
         assert!(
             matches!(got, ContentType::PlainText | ContentType::SourceCode),
             "build log should route to PlainText or SourceCode, got {got:?}"
+        );
+        #[cfg(not(feature = "onnx"))]
+        assert!(
+            matches!(got, ContentType::BuildOutput | ContentType::PlainText | ContentType::SourceCode),
+            "build log should route to BuildOutput, PlainText or SourceCode, got {got:?}"
         );
     }
 
     #[test]
     fn yaml_routes_to_source_code() {
-        // YAML lives in magika's `code` group; the chain returns it
-        // as SourceCode so the router picks the code-aware compressor.
         let yaml = "name: my-app\nversion: 1.0\ndependencies:\n  - foo\n";
+        #[cfg(feature = "onnx")]
         if !magika_onnx_runtime_supported_by_cpu() {
-            // Magika fallthrough — unidiff won't catch YAML,
-            // so the chain lands on PlainText.
             assert_eq!(detect(yaml), ContentType::PlainText);
         } else {
             assert_eq!(detect(yaml), ContentType::SourceCode);
         }
+        #[cfg(not(feature = "onnx"))]
+        assert!(matches!(detect(yaml), ContentType::SourceCode | ContentType::PlainText));
     }
 
     #[test]
@@ -240,13 +250,14 @@ mod tests {
                   impl Counter {\n    \
                       pub fn new() -> Self { Self { counts: HashMap::new() } }\n\
                   }\n";
+        #[cfg(feature = "onnx")]
         if !magika_onnx_runtime_supported_by_cpu() {
-            // Magika fallthrough — unidiff won't catch Rust source,
-            // so the chain lands on PlainText.
             assert_eq!(detect(rs), ContentType::PlainText);
         } else {
             assert_eq!(detect(rs), ContentType::SourceCode);
         }
+        #[cfg(not(feature = "onnx"))]
+        assert_eq!(detect(rs), ContentType::SourceCode);
     }
 
     #[test]

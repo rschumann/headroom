@@ -35,12 +35,17 @@
 //!   error early instead of crashing with SIGILL; the detection chain then
 //!   falls through to Tier 2 and Tier 3 normally.
 
+#[cfg(feature = "onnx")]
 use std::sync::mpsc;
+#[cfg(feature = "onnx")]
 use std::sync::{Mutex, OnceLock};
+#[cfg(feature = "onnx")]
 use std::time::Duration;
 
+#[cfg(feature = "onnx")]
 use magika::Session;
 use thiserror::Error;
+#[cfg(feature = "onnx")]
 use tracing;
 
 use crate::transforms::content_detector::ContentType;
@@ -57,8 +62,16 @@ use crate::transforms::content_detector::ContentType;
 ///
 /// Delegates to the shared [`crate::onnx_cpu`] guard so magika and the
 /// embedding scorer agree on a single CPU-support source of truth.
+#[cfg_attr(not(feature = "onnx"), allow(dead_code))]
 pub(crate) fn magika_onnx_runtime_supported_by_cpu() -> bool {
-    crate::onnx_cpu::onnx_runtime_supported_by_cpu()
+    #[cfg(feature = "onnx")]
+    {
+        crate::onnx_cpu::onnx_runtime_supported_by_cpu()
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        false
+    }
 }
 
 /// Errors from the magika detector. Wraps the underlying `magika::Error`
@@ -93,26 +106,13 @@ pub enum MagikaDetectorError {
 /// so init failure is recorded once and replayed cheaply on every
 /// subsequent call (no re-attempting the load — if the model file is
 /// missing or ort can't init, retrying just wastes cycles).
+#[cfg(feature = "onnx")]
 static MAGIKA_SESSION: OnceLock<Mutex<Result<Session, String>>> = OnceLock::new();
 
-/// Default cap on magika ONNX session init.
-///
-/// On some platforms `Session::new()` can hang indefinitely instead of
-/// returning an error. Root-caused on Windows: with `ort-load-dynamic`
-/// (Windows-gated in `Cargo.toml`), the bare `LoadLibrary("onnxruntime.dll")`
-/// search resolves to `C:\Windows\System32\onnxruntime.dll` — the Windows ML
-/// OS component (1.17.x on Win11 24H2+) — and initializing an ort 2.x
-/// session against it deadlocks at 0% CPU rather than erroring. A hang —
-/// unlike an `Err` — is not caught by the tiered fallback in
-/// [`crate::transforms::detection`], so it stalls the entire compression
-/// pipeline until the proxy's own 30s+ timeout fires on every request.
-///
-/// The real fix is `headroom/_ort.py`, which pins `ORT_DYLIB_PATH` to the
-/// pip-installed `onnxruntime` DLL before this crate can load ort. This
-/// timeout remains as the safety net for unpinned embedders of the crate.
-/// Override with `HEADROOM_MAGIKA_INIT_TIMEOUT_SECS`.
+#[cfg(feature = "onnx")]
 const MAGIKA_INIT_TIMEOUT_SECS_DEFAULT: u64 = 5;
 
+#[cfg(feature = "onnx")]
 fn magika_init_timeout() -> Duration {
     let secs = std::env::var("HEADROOM_MAGIKA_INIT_TIMEOUT_SECS")
         .ok()
@@ -122,6 +122,7 @@ fn magika_init_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
+#[cfg(feature = "onnx")]
 fn session() -> &'static Mutex<Result<Session, String>> {
     MAGIKA_SESSION.get_or_init(|| {
         // Early-out if the CPU can't run the precompiled ONNX Runtime.
@@ -184,18 +185,28 @@ pub fn magika_detect(content: &str) -> Result<ContentType, MagikaDetectorError> 
         return Ok(ContentType::PlainText);
     }
 
-    let mutex = session();
-    let mut guard = mutex.lock().map_err(|_| MagikaDetectorError::Poisoned)?;
-    let session = guard
-        .as_mut()
-        .map_err(|e| MagikaDetectorError::Init(e.clone()))?;
+    #[cfg(feature = "onnx")]
+    {
+        let mutex = session();
+        let mut guard = mutex.lock().map_err(|_| MagikaDetectorError::Poisoned)?;
+        let session = guard
+            .as_mut()
+            .map_err(|e| MagikaDetectorError::Init(e.clone()))?;
 
-    let bytes = content.as_bytes();
-    let file_type = session
-        .identify_content_sync(bytes)
-        .map_err(|e| MagikaDetectorError::Inference(e.to_string()))?;
+        let bytes = content.as_bytes();
+        let file_type = session
+            .identify_content_sync(bytes)
+            .map_err(|e| MagikaDetectorError::Inference(e.to_string()))?;
 
-    Ok(map_magika_label(file_type.info().label))
+        Ok(map_magika_label(file_type.info().label))
+    }
+
+    #[cfg(not(feature = "onnx"))]
+    {
+        Err(MagikaDetectorError::Init(
+            "magika ONNX feature disabled at build time".to_string(),
+        ))
+    }
 }
 
 /// Map a magika label string to Headroom's [`ContentType`] enum.
@@ -274,8 +285,8 @@ mod tests {
             match magika_detect(content) {
                 Err(MagikaDetectorError::Init(msg)) => {
                     assert!(
-                        msg.contains("AVX2"),
-                        "{hint}: expected AVX2 error, got: {msg}"
+                        msg.contains("AVX2") || msg.contains("disabled"),
+                        "{hint}: expected AVX2 or disabled error, got: {msg}"
                     );
                 }
                 other => panic!("{hint}: on no-AVX2 host expected Init(AVX2) error, got {other:?}"),
@@ -431,7 +442,10 @@ index abc123..def456 100644
             for r in [&r1, &r2, &r3] {
                 match r {
                     Err(MagikaDetectorError::Init(msg)) => {
-                        assert!(msg.contains("AVX2"), "expected AVX2 error, got: {msg}");
+                        assert!(
+                            msg.contains("AVX2") || msg.contains("disabled"),
+                            "expected AVX2 or disabled error, got: {msg}"
+                        );
                     }
                     other => panic!("on no-AVX2 host expected Init(AVX2) error, got {other:?}"),
                 }

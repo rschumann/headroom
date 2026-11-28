@@ -1,0 +1,22 @@
+[package]
+name = "headroom-native"
+version = "0.31.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone native Rust Headroom CLI and stdio MCP server (zero Python, zero Docker, zero ONNX)."
+
+[[bin]]
+name = "headroom"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true, features = ["derive", "env"] }
+headroom-core = { path = "../headroom-core", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
