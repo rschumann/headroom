@@ -57,6 +57,7 @@ jobs:
       - name: Install Rust toolchain & target
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: '1.95.0'
           targets: ${{ matrix.target }}
 
       - name: Install cross linker (Linux aarch64)
